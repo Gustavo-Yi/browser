@@ -46,9 +46,21 @@ internal static class BrowserGuard {
     [DllImport("kernel32.dll", SetLastError=true)] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
     [DllImport("kernel32.dll", SetLastError=true)] static extern bool GetProcessTimes(IntPtr process, out long created, out long exited, out long kernel, out long user);
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern bool CreateProcess(string exe, StringBuilder command, IntPtr pa, IntPtr ta, bool inherit, uint flags, IntPtr env, string cwd, ref StartupInfo info, out ProcessInfo process);
+    delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
     static IntPtr job;
     static readonly List<IntPtr> adoptedJobs = new List<IntPtr>();
-    static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
+    static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = Int32.MaxValue };
+    static ManagementScope wmiScope;
+    static ManagementScope GetWmiScope() {
+        if (wmiScope == null || !wmiScope.IsConnected) {
+            wmiScope = new ManagementScope(@"\\.\root\cimv2");
+            wmiScope.Connect();
+        }
+        return wmiScope;
+    }
     static readonly object OutputLock = new object();
     static void Send(object value) { lock(OutputLock) { Console.WriteLine(Json.Serialize(value)); Console.Out.Flush(); } }
     static void Check(bool value) { if (!value) throw new Win32Exception(Marshal.GetLastWin32Error()); }
@@ -144,6 +156,95 @@ internal static class BrowserGuard {
         } finally { CloseHandle(handle); }
         return (uint)pid;
     }
+    static List<Dictionary<string, object>> ListChromeProcesses(string root) {
+        var result = new List<Dictionary<string, object>>();
+        try {
+            var query = new SelectQuery("SELECT ProcessId,ExecutablePath,CommandLine,CreationDate FROM Win32_Process WHERE Name = 'chrome.exe'");
+            var options = new EnumerationOptions { ReturnImmediately = true, Rewindable = false };
+            using (var search = new ManagementObjectSearcher(GetWmiScope(), query, options))
+            using (var rows = search.Get()) {
+                foreach (ManagementObject row in rows) {
+                    try {
+                        string cmd = row["CommandLine"] as string;
+                        if (String.IsNullOrEmpty(cmd) || cmd.IndexOf(root, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                        string rawCreated = row["CreationDate"] as string;
+                        string createdAt = String.IsNullOrEmpty(rawCreated)
+                            ? ""
+                            : ManagementDateTimeConverter.ToDateTime(rawCreated).ToUniversalTime().ToString("o");
+                        result.Add(new Dictionary<string, object> {
+                            { "pid", Convert.ToInt32(row["ProcessId"]) },
+                            { "executable", row["ExecutablePath"] as string },
+                            { "commandLine", cmd },
+                            { "createdAt", createdAt }
+                        });
+                    } finally { row.Dispose(); }
+                }
+            }
+        } catch {
+            wmiScope = null;
+            throw;
+        }
+        return result;
+    }
+    static Dictionary<string, object> RequestCloseProcess(Dictionary<string, object> request) {
+        int pid = Convert.ToInt32(request["pid"]);
+        string expectedCreated = request.ContainsKey("createdAt") ? request["createdAt"] as string : null;
+        string expectedExe = request.ContainsKey("executable") ? request["executable"] as string : null;
+        string expectedCmd = request.ContainsKey("commandLine") ? request["commandLine"] as string : null;
+        using (var row = new ManagementObject("Win32_Process.Handle='" + pid + "'")) {
+            try { row.Get(); }
+            catch (ManagementException ex) {
+                if (ex.ErrorCode == ManagementStatus.NotFound) {
+                    return new Dictionary<string, object> { { "requested", false }, { "gone", true } };
+                }
+                throw;
+            }
+            string rawCreated = row["CreationDate"] as string;
+            string actualCreated = String.IsNullOrEmpty(rawCreated)
+                ? ""
+                : ManagementDateTimeConverter.ToDateTime(rawCreated).ToUniversalTime().ToString("o");
+            string actualExe = row["ExecutablePath"] as string;
+            string actualCmd = row["CommandLine"] as string;
+            if (!String.Equals(actualCreated, expectedCreated, StringComparison.Ordinal) ||
+                !String.Equals(actualExe, expectedExe, StringComparison.OrdinalIgnoreCase) ||
+                !String.Equals(actualCmd, expectedCmd, StringComparison.Ordinal)) {
+                throw new Exception("浏览器进程身份已改变，未发送关闭命令。");
+            }
+        }
+        int count = 0;
+        uint targetPid = (uint)pid;
+        EnumWindows((h, p) => {
+            uint owner;
+            GetWindowThreadProcessId(h, out owner);
+            if (owner == targetPid && PostMessage(h, 0x0010, IntPtr.Zero, IntPtr.Zero)) count++;
+            return true;
+        }, IntPtr.Zero);
+        return new Dictionary<string, object> { { "requested", count > 0 }, { "windows", count } };
+    }
+    static int RunService(Process owner) {
+        string line;
+        while ((line = Console.ReadLine()) != null) {
+            if (owner.HasExited) return 0;
+            if (String.IsNullOrWhiteSpace(line)) continue;
+            object id = null;
+            try {
+                var request = Json.Deserialize<Dictionary<string, object>>(line);
+                if (request != null && request.ContainsKey("id")) id = request["id"];
+                string op = request != null && request.ContainsKey("op") ? request["op"] as string : null;
+                if (op == "list") {
+                    string root = request.ContainsKey("root") ? request["root"] as string : "";
+                    Send(new { id = id, ok = true, rows = ListChromeProcesses(root ?? "") });
+                } else if (op == "close") {
+                    Send(new { id = id, ok = true, result = RequestCloseProcess(request) });
+                } else {
+                    Send(new { id = id, ok = false, error = "Unsupported operation" });
+                }
+            } catch (Exception error) {
+                Send(new { id = id, ok = false, error = error.Message });
+            }
+        }
+        return 0;
+    }
     static int Main(string[] args) {
         try {
             Console.InputEncoding = new UTF8Encoding(false); Console.OutputEncoding = new UTF8Encoding(false);
@@ -151,6 +252,7 @@ internal static class BrowserGuard {
                 IntPtr ownerHandle = owner.Handle;
                 var ownerWatch = new Thread(() => { WaitForSingleObject(ownerHandle, UInt32.MaxValue); Environment.Exit(0); });
                 ownerWatch.IsBackground = true; ownerWatch.Start();
+                if (args.Length >= 2 && args[1] == "--service") return RunService(owner);
                 string first = Console.ReadLine(); if (first == null || owner.HasExited) return 0;
                 var request = Json.Deserialize<Dictionary<string, object>>(first);
                 job = NewJob(); // KILL_ON_JOB_CLOSE, no breakaway

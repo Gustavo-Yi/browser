@@ -13,6 +13,7 @@ const { ClientLifecycle } = require('./lib/client-lifecycle');
 const { UpdateCoordinator } = require('./lib/update-coordinator');
 const { UpdatePushClient } = require('./lib/update-push-client');
 const { UpdateWebSocketClient } = require('./lib/update-websocket-client');
+const { windowStatePath, loadWindowState, applyWindowState, attachWindowState } = require('./lib/window-state');
 
 autoUpdater.logger = log;
 log.transports.file.level = 'info';
@@ -48,15 +49,22 @@ async function createWindow() {
     try {
         await migrateLegacyData(userData, [path.join(app.getPath('appData'), '钰彤指纹浏览器')], listProcesses);
     } catch (error) { migrationError = error.message; log.warn('Legacy migration stopped safely', error); }
-    const workArea = screen.getPrimaryDisplay().workAreaSize;
     const entry = path.join(__dirname, 'index.html');
     const entryURL = pathToFileURL(entry).href;
+    const stateFile = windowStatePath(userData);
+    const savedWindowState = loadWindowState({ file: stateFile, screen, log });
     const win = new BrowserWindow({
-        width: Math.min(1440, Math.max(920, workArea.width - 100)),
-        height: Math.min(960, Math.max(680, workArea.height - 80)),
-        minWidth: 900, minHeight: 680, center: true,
+        ...savedWindowState.options,
         title: 'YT多开浏览器', icon: path.join(__dirname, 'yutonglogo.png'), autoHideMenuBar: true,
         webPreferences: { preload: path.join(__dirname, 'preload.js'), nodeIntegration: false, contextIsolation: true, sandbox: true, webviewTag: false }
+    });
+    applyWindowState(win, savedWindowState);
+    const windowState = attachWindowState(win, {
+        file: stateFile,
+        initialState: savedWindowState.initialState,
+        rawSerialized: savedWindowState.rawSerialized,
+        log,
+        shouldIgnore: () => hiddenToTray
     });
     mainWindow = win;
     protectWindow(win, entryURL);
@@ -137,9 +145,13 @@ async function createWindow() {
         hide: () => {
             // Never hide the only usable window if tray creation failed.
             if (!tray || tray.isDestroyed()) throw Error('托盘图标不可用，未隐藏客户端，请重试或选择退出。');
+            windowState.flush();
             hiddenToTray = true; clearTimeout(focusTimer); win.setAlwaysOnTop(false); win.hide();
         },
-        quit: () => app.quit()
+        quit: () => {
+            windowState.flush();
+            app.quit();
+        }
     });
     tray = new Tray(path.join(__dirname, 'yutonglogo.ico'));
     tray.setToolTip('YT 多开客户端');
@@ -185,6 +197,7 @@ async function createWindow() {
                 const failed = error => { installError = error; };
                 autoUpdater.on('error', failed);
                 try {
+                    windowState.flush();
                     autoUpdater.quitAndInstall(true, true);
                     if (installError) throw installError;
                 } finally { autoUpdater.removeListener('error', failed); }
@@ -197,12 +210,16 @@ async function createWindow() {
         if (!updating) void lifecycle.closeWindow();
     });
     win.on('query-session-end', event => {
+        windowState.flush();
         if (lifecycle.allowQuit) return;
         // Windows shutdown doesn't emit before-quit. Delay while Chrome saves its data.
         event.preventDefault();
         void lifecycle.exit({ interactive: false }).catch(error => lifecycle.reportError(error));
     });
-    win.on('session-end', () => manager.beginShutdown());
+    win.on('session-end', () => {
+        windowState.flush();
+        manager.beginShutdown();
+    });
     const timer = setInterval(() => { if (!manager.busy) void manager.refresh().catch(() => {}); }, 5000);
     timer.unref();
     win.on('closed', () => {

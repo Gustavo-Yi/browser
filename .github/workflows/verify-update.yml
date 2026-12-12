@@ -8,7 +8,7 @@ on:
       version:
         description: Published target version
         required: true
-        default: '2.2.17'
+        default: '2.2.18'
       mode:
         description: Online updater or separate manual-install data-retention test
         type: choice

@@ -19,7 +19,7 @@ const {compareVersions} = require('../lib/update-protocol');
 const repo = 'Gustavo-Yi/browser', target = (process.env.YT_TARGET_VERSION || '').replace(/^v/,'');
 assert.match(target, /^\d+\.\d+\.\d+$/);
 assert.equal(target, require('../package.json').version);
-const oldVersion = '2.2.16';
+const oldVersion = '2.2.17';
 const mode = process.env.YT_UPGRADE_MODE || 'online';
 assert(['online','manual','push'].includes(mode));
 const networkUpgrade = mode !== 'manual';
@@ -313,7 +313,7 @@ const watchdog = setTimeout(() => {fs.writeFileSync(path.join(evidence,'watchdog
     const archive = path.join(installDir,'resources/app.asar');
     // Windows Git checkout can use CRLF while a local release build uses LF.
     const normalized = value => value.toString('utf8').replace(/\r\n/g,'\n');
-    for (const file of ['main.js','preload.js','renderer.js','style.css','lib/account-manager.js','lib/storage.js','lib/security.js','lib/windows-processes.js','lib/browser-guard.js','lib/client-lifecycle.js','lib/update-coordinator.js','lib/update-protocol.js','lib/update-push-client.js','lib/update-websocket-client.js']) assert.equal(normalized(asar.extractFile(archive,file)),normalized(fs.readFileSync(path.join(__dirname,'..',file))),file);
+    for (const file of ['main.js','preload.js','renderer.js','style.css','lib/account-manager.js','lib/storage.js','lib/security.js','lib/windows-processes.js','lib/window-state.js','lib/browser-guard.js','lib/client-lifecycle.js','lib/update-coordinator.js','lib/update-protocol.js','lib/update-push-client.js','lib/update-websocket-client.js']) assert.equal(normalized(asar.extractFile(archive,file)),normalized(fs.readFileSync(path.join(__dirname,'..',file))),file);
     check('installed native browser guard exists outside ASAR', fs.existsSync(path.join(installDir,'resources/native/YTBrowserGuard.exe')));
     const state = await page.evaluate('electronAPI.getState()');
     assert.equal(state.ok,true,JSON.stringify(state));assert.deepEqual(state.accounts.map(x=>x.id),ids);

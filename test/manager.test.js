@@ -207,3 +207,45 @@ test('IPC trusts only the exact local main frame, not sibling windows or child f
     assert.equal(trustedSender({ sender: contents, senderFrame: { url: frame.url } }, contents, frame.url), false);
     assert.equal(trustedSender({ sender: contents, senderFrame: frame }, contents, 'https://example.invalid'), false);
 });
+
+test('launchAllProfilesInOrder avoids redundant refresh, findChrome, focus and disk saves while preserving strict order', async () => {
+    const f = setup();
+    let listCalls = 0, findCalls = 0, focusCalls = 0;
+    const launchedOrder = [];
+    const manager = new AccountManager({
+        userData: f.root,
+        processes: {
+            async listProcesses() { listCalls++; return [...f.records]; },
+            async requestClose(record) {
+                const i = f.records.findIndex(item => item === record);
+                if (i >= 0) f.records.splice(i, 1);
+            }
+        },
+        spawnProcess: (_exe, args) => {
+            const profile = args[0].slice(16);
+            launchedOrder.push(path.basename(profile));
+            const child = new EventEmitter(); child.pid = 910000 + launchedOrder.length; child.unref = () => {};
+            setImmediate(() => {
+                f.records.push({ pid: child.pid, executable: 'C:\\fixture\\chrome.exe', createdAt: String(child.pid), profile });
+                child.emit('spawn');
+            });
+            return child;
+        },
+        findChrome: () => { findCalls++; return 'C:\\fixture\\chrome.exe'; },
+        focus: () => { focusCalls++; },
+        launchTimeout: 500, closeTimeout: 50, pollDelay: 1, batchDelay: 1, log: { warn() {} }
+    });
+    manager.addAccounts({ prefix: '批量', count: 3 });
+    const beforeRaw = fs.readFileSync(f.file, 'utf8');
+    const expectedIds = manager.accounts.map(a => a.id);
+
+    const res = await manager.launchAllProfilesInOrder();
+    assert.equal(res.launched, 4);
+    assert.deepEqual(launchedOrder, expectedIds);
+    assert.equal(findCalls, 1, 'findChrome should run once per batch');
+    assert.equal(listCalls, 5, 'only 1 initial refresh + 1 post-launch refresh per profile');
+    assert.equal(focusCalls, 1, 'focus should run once at the end of batch');
+    assert.equal(fs.readFileSync(f.file + '.bak', 'utf8'), beforeRaw, 'batch save should happen once so backup keeps pre-batch state');
+    assert(manager.accounts.every(a => a.lastUsed.length > 0));
+    await manager.closeAllProfiles();
+});
